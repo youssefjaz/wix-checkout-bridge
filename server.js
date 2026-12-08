@@ -28,6 +28,21 @@ app.get("/health", (req, res) => {
   res.status(200).json({ ok: true, service: "wix-checkout-bridge" });
 });
 
+async function resolveCheckoutUrl(payload) {
+  // 1. If your bridge creates a real Wix checkout session via API, return that session's checkout URL here.
+  // 2. Otherwise, use WIX_CHECKOUT_URL (e.g. https://www.theperfectglow.store/checkout) and attach query params
+  //    or a generated checkoutId if your target flow expects one.
+  const baseUrl = (process.env.WIX_CHECKOUT_URL || "https://www.theperfectglow.store/checkout").trim();
+  const url = new URL(baseUrl);
+
+  if (payload.productId) url.searchParams.set("productId", String(payload.productId));
+  if (payload.variantId) url.searchParams.set("variantId", String(payload.variantId));
+  if (payload.currency) url.searchParams.set("currency", String(payload.currency));
+  if (payload.quantity) url.searchParams.set("quantity", String(payload.quantity));
+
+  return url.toString();
+}
+
 app.post("/proxy/wix-checkout", async (req, res) => {
   try {
     const {
@@ -44,17 +59,19 @@ app.post("/proxy/wix-checkout", async (req, res) => {
       ? Math.floor(Number(quantity))
       : 1;
 
-    const checkoutUrl = process.env.WIX_CHECKOUT_URL || "";
+    const checkoutUrl = await resolveCheckoutUrl({
+      shopDomain,
+      currency,
+      productId,
+      variantId,
+      price,
+      quantity: cleanQty,
+      items
+    });
 
-    if (!checkoutUrl) {
-      return res.status(503).json({
-        error: "WIX_CHECKOUT_URL is not configured on the bridge server."
-      });
-    }
-
-    if (checkoutUrl.includes("/thank-you-page")) {
+    if (!checkoutUrl || checkoutUrl.includes("/thank-you-page")) {
       return res.status(400).json({
-        error: "Refusing to redirect to /thank-you-page before payment completion."
+        error: "Invalid checkout URL or blocked /thank-you-page redirect."
       });
     }
 
