@@ -7,19 +7,25 @@ const DEFAULT_SHOP = "ytum8r-0v.myshopify.com";
 const DEFAULT_STOREFRONT = "https://theperfect-glow.shop";
 const DEFAULT_WIX_CHECKOUT = "https://www.theperfectglow.store";
 const GUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const MAX_CART_LINES = 20;
+const VARIANT_FIELDS = `
+  __typename id
+  ... on ProductVariant {
+    title availableForSale requiresShipping requiresComponents sku
+    image { url width height altText }
+    price { amount currencyCode }
+    quantityRule { minimum maximum increment }
+    product { id title featuredImage { url width height altText } requiresSellingPlan }
+  }
+`;
 const SHOPIFY_VARIANT = `
   query BridgeProduct($id: ID!) @inContext(country: US, language: EN) {
-    node(id: $id) {
-      __typename
-      id
-      ... on ProductVariant {
-        title availableForSale requiresShipping requiresComponents sku
-        image { url width height altText }
-        price { amount currencyCode }
-        quantityRule { minimum maximum increment }
-        product { id title featuredImage { url width height altText } requiresSellingPlan }
-      }
-    }
+    node(id: $id) { ${VARIANT_FIELDS} }
+  }
+`;
+const SHOPIFY_CART_VARIANTS = `
+  query BridgeCartProducts($ids: [ID!]!) @inContext(country: US, language: EN) {
+    nodes(ids: $ids) { ${VARIANT_FIELDS} }
   }
 `;
 
@@ -48,6 +54,7 @@ function readConfig(env) {
   return {
     shop, currency, allowedOrigins, checkoutOrigin: checkoutOrigin.origin,
     wixSiteId: (env.WIX_SITE_ID || "").trim(), wixKey: (env.WIX_API_KEY || "").trim(),
+    cartCheckoutEnabled: env.WIX_CART_CHECKOUT_ENABLED === "true",
   };
 }
 
@@ -74,6 +81,47 @@ function parseSelection(body, config) {
     throw new CheckoutError(400, "Quantity must be a whole number from 1 to 100.");
   }
   return { productId, variantId, quantity };
+}
+
+function parseCartSelection(body, config) {
+  if (config.currency !== "USD" || !body || body.shopDomain !== config.shop || body.currency !== config.currency) {
+    throw new CheckoutError(400, "This cart checkout is available for this Shopify store in USD only.");
+  }
+  if (!Array.isArray(body.items) || body.items.length < 1 || body.items.length > MAX_CART_LINES) {
+    throw new CheckoutError(400, `Checkout with Wix supports 1 to ${MAX_CART_LINES} cart lines.`);
+  }
+  const seen = new Set();
+  return body.items.map(item => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new CheckoutError(400, "Invalid cart line.");
+    const productId = numericId(item.productId, "product ID");
+    const variantId = numericId(item.variantId, "variant ID");
+    const { quantity, expectedUnitPriceCents } = item;
+    if (seen.has(variantId)) throw new CheckoutError(400, "This cart has duplicate variant lines and cannot be transferred.");
+    seen.add(variantId);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
+      throw new CheckoutError(400, "Cart quantities must be whole numbers from 1 to 100.");
+    }
+    if (!Number.isSafeInteger(expectedUnitPriceCents) || expectedUnitPriceCents < 0 || expectedUnitPriceCents > 99999999999) {
+      throw new CheckoutError(400, "The cart price could not be verified.");
+    }
+    return { productId, variantId, quantity, expectedUnitPriceCents };
+  });
+}
+
+function usdCents(value) {
+  const match = typeof value === "string" && /^(\d{1,12})(?:\.(\d{1,2})0*)?$/.exec(value);
+  return match ? Number(match[1]) * 100 + Number((match[2] || "").padEnd(2, "0")) : null;
+}
+
+function verifyWixLines(cart, customItems) {
+  const lines = cart.lineItems;
+  if (!Array.isArray(lines) || lines.length !== customItems.length) return false;
+  const signature = (name, quantity, price) => JSON.stringify([name, quantity, price]);
+  const expected = customItems.map(item => signature(item.name.original, item.quantityInfo.requestedQuantity,
+    usdCents(item.pricing.price.amount))).sort();
+  const actual = lines.map(line => signature(line?.name?.original, line?.quantityInfo?.confirmedQuantity,
+    usdCents(line?.pricing?.unitPrice?.amount))).sort();
+  return expected.every((item, index) => item === actual[index]);
 }
 
 function shopifyImage(image) {
@@ -115,16 +163,19 @@ function createBridge(config, { fetcher = fetch, pause = sleep } = {}) {
     }, step);
   }
 
-  async function getProduct({ variantId, productId, quantity }) {
-    const id = `gid://shopify/ProductVariant/${variantId}`;
+  async function getShopifyData(query, variables) {
     const payload = await requestJson(fetcher, `https://${config.shop}/api/2026-10/graphql.json`, {
       method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ query: SHOPIFY_VARIANT, variables: { id } }),
+      body: JSON.stringify({ query, variables }),
     }, "shopify-variant");
     if (payload.errors?.length || !payload.data) {
       throw new CheckoutError(502, "Could not verify the Shopify product. Please try again.", "shopify-variant");
     }
-    const variant = payload.data.node;
+    return payload.data;
+  }
+
+  function verifyProduct(variant, { variantId, productId, quantity, expectedUnitPriceCents }) {
+    const id = `gid://shopify/ProductVariant/${variantId}`;
     if (variant?.__typename !== "ProductVariant" || variant.id !== id ||
         variant.product?.id !== `gid://shopify/Product/${productId}`) {
       throw new CheckoutError(404, "This Shopify product or variant was not found.");
@@ -141,6 +192,9 @@ function createBridge(config, { fetcher = fetch, pause = sleep } = {}) {
     if (variant.price?.currencyCode !== config.currency || typeof amount !== "string" ||
         !/^(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,2})?$/.test(amount)) {
       throw new CheckoutError(502, "The Shopify product price could not be verified.", "shopify-price");
+    }
+    if (expectedUnitPriceCents !== undefined && usdCents(amount) !== expectedUnitPriceCents) {
+      throw new CheckoutError(409, "A cart price changed or could not be preserved. Refresh your cart and try again.");
     }
     const productTitle = variant.product.title?.trim();
     if (!productTitle) throw new CheckoutError(502, "The Shopify product has no title.", "shopify-title");
@@ -200,27 +254,35 @@ function createBridge(config, { fetcher = fetch, pause = sleep } = {}) {
     try { return await task; } finally { imports.delete(key); }
   }
 
-  return async function checkout(selection) {
+  function requireWixConfig() {
     if (!config.wixKey || !GUID.test(config.wixSiteId)) {
       throw new CheckoutError(503, "Checkout is not configured. Please try again later.", "wix-config");
     }
-    const product = await getProduct(selection);
+  }
+
+  async function lineFor(product, quantity, fixedQuantity = false) {
     const image = await readyWixImage(product.image);
+    return {
+      name: { original: product.title },
+      quantityInfo: { requestedQuantity: quantity, ...(fixedQuantity ? { fixedQuantity: true } : {}) },
+      pricing: { price: { amount: product.amount } },
+      attributes: {
+        itemType: { preset: "PHYSICAL" },
+        physicalProperties: { shippable: true, ...(product.sku ? { sku: product.sku } : {}) },
+        ...(image ? { image } : {}),
+      },
+    };
+  }
+
+  async function openCheckout(customItems, verifyLines = false) {
     const { cart } = await wix("/ecom/v2/carts", "POST", {
-      cart: { source: { channelType: "WEB" }, customerInfo: { openAccess: true } },
-      customItems: [{
-        name: { original: product.title },
-        quantityInfo: { requestedQuantity: selection.quantity },
-        pricing: { price: { amount: product.amount } },
-        attributes: {
-          itemType: { preset: "PHYSICAL" },
-          physicalProperties: { shippable: true, ...(product.sku ? { sku: product.sku } : {}) },
-          ...(image ? { image } : {}),
-        },
-      }],
+      cart: { source: { channelType: "WEB" }, customerInfo: { openAccess: true } }, customItems,
     }, "wix-create-cart");
     if (!GUID.test(cart?.id || "") || cart.businessInfo?.currencyCode !== config.currency) {
       throw new CheckoutError(502, "Wix checkout currency could not be verified.", "wix-cart-currency");
+    }
+    if (verifyLines && !verifyWixLines(cart, customItems)) {
+      throw new CheckoutError(502, "Wix did not preserve the full cart. Your Shopify cart was not changed.", "wix-cart-lines");
     }
     const { checkoutUrl } = await wix(`/ecom/v2/carts/${cart.id}/get-checkout-url`, "POST",
       { currencyCode: config.currency }, "wix-checkout-url");
@@ -230,13 +292,47 @@ function createBridge(config, { fetcher = fetch, pause = sleep } = {}) {
         !/\/checkout\/?$/.test(url.pathname) || url.searchParams.get("checkoutId") !== cart.id) {
       throw new CheckoutError(502, "Wix did not return the expected checkout link.", "wix-checkout-url");
     }
+    if (verifyLines) {
+      const currencies = url.searchParams.getAll("currency");
+      if (url.href.includes("#") || url.pathname !== "/checkout" ||
+          url.searchParams.getAll("checkoutId").length !== 1 || currencies.length > 1 ||
+          (currencies.length === 1 && currencies[0] !== config.currency) ||
+          [...url.searchParams.keys()].some(key => key !== "checkoutId" && key !== "currency")) {
+        throw new CheckoutError(502, "Wix did not return the expected checkout link.", "wix-checkout-url");
+      }
+    }
     return url.href;
+  }
+
+  return {
+    async checkout(selection) {
+      requireWixConfig();
+      const id = `gid://shopify/ProductVariant/${selection.variantId}`;
+      const { node } = await getShopifyData(SHOPIFY_VARIANT, { id });
+      return openCheckout([await lineFor(verifyProduct(node, selection), selection.quantity)]);
+    },
+    async checkoutCart(selections) {
+      requireWixConfig();
+      const ids = selections.map(item => `gid://shopify/ProductVariant/${item.variantId}`);
+      const { nodes } = await getShopifyData(SHOPIFY_CART_VARIANTS, { ids });
+      if (!Array.isArray(nodes) || nodes.length !== selections.length) {
+        throw new CheckoutError(502, "Could not verify the full Shopify cart. Please try again.", "shopify-cart");
+      }
+      const verified = selections.map((selection, index) => verifyProduct(nodes[index], selection));
+      const lines = [];
+      // Limit simultaneous Wix Media calls and wait for every line before creating a cart.
+      for (let start = 0; start < verified.length; start += 4) {
+        lines.push(...await Promise.all(verified.slice(start, start + 4)
+          .map((product, index) => lineFor(product, selections[start + index].quantity, true))));
+      }
+      return openCheckout(lines, true);
+    },
   };
 }
 
 function createApp({ env = process.env, fetcher = fetch, pause = sleep, logger = console } = {}) {
   const config = readConfig(env);
-  const checkout = createBridge(config, { fetcher, pause });
+  const { checkout, checkoutCart } = createBridge(config, { fetcher, pause });
   const app = express();
   app.disable("x-powered-by");
   app.use(cors({
@@ -247,26 +343,34 @@ function createApp({ env = process.env, fetcher = fetch, pause = sleep, logger =
 
   app.get(["/", "/health"], (_req, res) => res.json({ ok: true, service: "wix-checkout-bridge" }));
 
-  app.post("/proxy/wix-checkout", async (req, res) => {
-    res.set("Cache-Control", "no-store");
-    try {
-      if (req.get("Origin") && !config.allowedOrigins.includes(req.get("Origin"))) {
-        throw new CheckoutError(403, "This storefront origin is not allowed.");
+  function checkoutHandler(selectCheckout, requireOrigin = false) {
+    return async (req, res) => {
+      res.set("Cache-Control", "no-store");
+      try {
+        const origin = req.get("Origin");
+        if ((origin || requireOrigin) && !config.allowedOrigins.includes(origin)) {
+          throw new CheckoutError(403, "This storefront origin is not allowed.");
+        }
+        if (!req.is("application/json")) throw new CheckoutError(415, "Use application/json.");
+        res.json({ checkoutUrl: await selectCheckout(req.body) });
+      } catch (err) {
+        if (err instanceof CheckoutError) {
+          if (err.step) logger.warn("Checkout bridge failed", { step: err.step, upstreamStatus: err.upstreamStatus });
+          if (err.status === 503) res.set("Retry-After", "4");
+          res.status(err.status).json({ error: err.message });
+        } else {
+          logger.error("Checkout bridge failed", { step: "internal" });
+          res.status(500).json({ error: "Could not start checkout. Please try again." });
+        }
       }
-      if (!req.is("application/json")) throw new CheckoutError(415, "Use application/json.");
-      const selection = parseSelection(req.body, config);
-      res.json({ checkoutUrl: await checkout(selection) });
-    } catch (err) {
-      if (err instanceof CheckoutError) {
-        if (err.step) logger.warn("Checkout bridge failed", { step: err.step, upstreamStatus: err.upstreamStatus });
-        if (err.status === 503) res.set("Retry-After", "4");
-        res.status(err.status).json({ error: err.message });
-      } else {
-        logger.error("Checkout bridge failed", { step: "internal" });
-        res.status(500).json({ error: "Could not start checkout. Please try again." });
-      }
-    }
-  });
+    };
+  }
+
+  app.post("/proxy/wix-checkout", checkoutHandler(body => checkout(parseSelection(body, config))));
+  app.post("/proxy/wix-cart-checkout", checkoutHandler(body => {
+    if (!config.cartCheckoutEnabled) throw new CheckoutError(404, "Wix cart checkout is not enabled on this bridge.");
+    return checkoutCart(parseCartSelection(body, config));
+  }, true));
 
   app.use((err, _req, res, _next) => {
     if (err.type === "entity.too.large") return res.status(413).json({ error: "Checkout request is too large." });
