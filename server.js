@@ -4,18 +4,23 @@ const cors = require("cors");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+function normalizeOrigin(value) {
+  return String(value || "").trim().replace(/\/+$/, "");
+}
+
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || "")
   .split(",")
-  .map((origin) => origin.trim())
+  .map(normalizeOrigin)
   .filter(Boolean);
 
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(origin)) {
+      const cleanOrigin = normalizeOrigin(origin);
+      if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(cleanOrigin)) {
         return callback(null, true);
       }
-      return callback(new Error("Origin not allowed by CORS"));
+      return callback(null, false);
     },
     methods: ["GET", "POST", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"]
@@ -24,14 +29,23 @@ app.use(
 
 app.use(express.json());
 
+app.get("/", (req, res) => {
+  res.status(200).json({ ok: true, service: "wix-checkout-bridge" });
+});
+
 app.get("/health", (req, res) => {
   res.status(200).json({ ok: true, service: "wix-checkout-bridge" });
 });
 
+app.get("/admin", (req, res) => {
+  res.status(200).json({
+    ok: true,
+    service: "wix-checkout-bridge",
+    message: "Configure environment variables and deploys in Render."
+  });
+});
+
 async function resolveCheckoutUrl(payload) {
-  // 1. If your bridge creates a real Wix checkout session via API, return that session's checkout URL here.
-  // 2. Otherwise, use WIX_CHECKOUT_URL (e.g. https://www.theperfectglow.store/checkout) and attach query params
-  //    or a generated checkoutId if your target flow expects one.
   const baseUrl = (process.env.WIX_CHECKOUT_URL || "https://www.theperfectglow.store/checkout").trim();
   const url = new URL(baseUrl);
 
@@ -55,9 +69,10 @@ app.post("/proxy/wix-checkout", async (req, res) => {
       items = []
     } = req.body || {};
 
-    const cleanQty = Number.isFinite(Number(quantity)) && Number(quantity) > 0
-      ? Math.floor(Number(quantity))
-      : 1;
+    const cleanQty =
+      Number.isFinite(Number(quantity)) && Number(quantity) > 0
+        ? Math.floor(Number(quantity))
+        : 1;
 
     const checkoutUrl = await resolveCheckoutUrl({
       shopDomain,
